@@ -759,6 +759,7 @@ static long process_descriptor(struct keyboard *kbd, uint8_t code,
           }
 
       }
+			break;
 		default:
 			break;
 		}
@@ -1761,6 +1762,8 @@ struct keyboard *new_keyboard(struct config *config, const struct output *output
 	struct keyboard *kbd;
 
 	kbd = calloc(1, sizeof(struct keyboard));
+  memset(kbd->mod_idx, -1, sizeof(kbd->mod_idx));
+  memset(kbd->active_idx, -1, sizeof(kbd->active_idx));
 
 	kbd->original_config = config;
 	memcpy(&kbd->config, kbd->original_config, sizeof(struct config));
