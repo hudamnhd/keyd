@@ -598,6 +598,14 @@ static void schedule_timeout(struct keyboard *kbd, long timeout)
 	kbd->timeouts[kbd->nr_timeouts++] = timeout;
 }
 
+static inline void oneshot_schedule(struct keyboard *kbd, long time)
+{
+    if (kbd->config.oneshot_timeout) {
+        kbd->oneshot_timeout = time + kbd->config.oneshot_timeout;
+        schedule_timeout(kbd, kbd->oneshot_timeout);
+    }
+}
+
 static long calculate_main_loop_timeout(struct keyboard *kbd, long time)
 {
 	size_t i;
@@ -711,12 +719,8 @@ static void resolve_toggle_on_layer(struct keyboard *kbd, struct layer_trigger *
 			clear_mod_layers(kbd);
 			should_update_mod = 1;
 		} else {
-			kbd->layer_state[idx].oneshot_depth++;
-
-			if (kbd->config.oneshot_timeout) {
-				kbd->oneshot_timeout = time + kbd->config.oneshot_timeout;
-				schedule_timeout(kbd, kbd->oneshot_timeout);
-			}
+      kbd->layer_state[idx].oneshot_depth++;
+      oneshot_schedule(kbd, time);
 		}
 	}
 
@@ -805,11 +809,7 @@ static long process_descriptor(struct keyboard *kbd, uint8_t code,
 							break;
 						kbd->layer_state[idx].oneshot_depth++;
 					}
-
-					if (kbd->config.oneshot_timeout) {
-						kbd->oneshot_timeout = time + kbd->config.oneshot_timeout;
-						schedule_timeout(kbd, kbd->oneshot_timeout);
-					}
+          oneshot_schedule(kbd, time);
 				}
 			}
 
@@ -1026,10 +1026,7 @@ static long process_descriptor(struct keyboard *kbd, uint8_t code,
 
 			if (kbd->oneshot_latch) {
 				kbd->layer_state[idx].oneshot_depth++;
-				if (kbd->config.oneshot_timeout) {
-					kbd->oneshot_timeout = time + kbd->config.oneshot_timeout;
-					schedule_timeout(kbd, kbd->oneshot_timeout);
-				}
+        oneshot_schedule(kbd, time);
 			} else {
 				deactivate_layer(kbd, idx);
 				update_mods(kbd, -1, 0);
@@ -1420,10 +1417,7 @@ static long process_descriptor(struct keyboard *kbd, uint8_t code,
 					}
 				}
 
-				if (kbd->config.oneshot_timeout) {
-					kbd->oneshot_timeout = time + kbd->config.oneshot_timeout;
-					schedule_timeout(kbd, kbd->oneshot_timeout);
-				}
+        oneshot_schedule(kbd, time);
 			} else {
 				for (j = 0; j < MAX_DESCRIPTOR_ARGS; j++) {
 					idx = d->args[j].idx;
