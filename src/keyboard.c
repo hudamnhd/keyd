@@ -457,16 +457,20 @@ static int is_modifier_layer(struct keyboard *kbd, int idx)
 
 static void clear_mod_layers(struct keyboard *kbd)
 {
-	for (int j = 0; j < kbd->mod_count; j++) {
-		int idx = kbd->mod_idx[j];
+    if (kbd->mod_count > 0) {
+        for (int j = 0; j < kbd->mod_count; j++) {
+            int idx = kbd->mod_idx[j];
 
-		if (kbd->layer_state[idx].toggled)
-			kbd->layer_state[idx].toggled = 0;
+            if (kbd->layer_state[idx].toggled)
+                kbd->layer_state[idx].toggled = 0;
 
-		kbd->mod_idx[j] = -1;
-	}
+            kbd->mod_idx[j] = -1;
+        }
 
-	kbd->mod_count = 0;
+        kbd->output.send_overlay("");
+    }
+
+    kbd->mod_count = 0;
 }
 
 static void add_mod_layer(struct keyboard *kbd, int idx)
@@ -550,8 +554,19 @@ static void clear_oneshot(struct keyboard *kbd)
 	for (i = 0; i < kbd->config.nr_layers; i++)
 		while (kbd->layer_state[i].oneshot_depth) {
 
+      // printf("[DEBUG] idx=%d | active=%d | name=%s | oneshot_depth=%d | toggle=%d\n",
+      //        i,
+      //        kbd->layer_state[i].active,
+      //        kbd->config.layers[i].name,
+      //        kbd->layer_state[i].oneshot_depth,
+      //        kbd->layer_state[i].toggled);
+      //
 			if (kbd->layer_state[i].toggled) {
 				kbd->layer_state[i].toggled = 0;
+
+        if (kbd->layer_state[i].active > 1)
+          deactivate_layer(kbd, i);
+
 				kbd->layer_prefix = NULL;
 			}
 
@@ -1466,13 +1481,18 @@ static long process_descriptor(struct keyboard *kbd, uint8_t code,
 	case OP_TOGGLEL: {
 		int j;
 		int should_update_mod = 0;
-		int should_clear_mod = 0;
 
 		if (pressed) {
 			struct layer_trigger *lt = NULL;
+			int found_active_idx = 0;
+			int layer_toggled = 0;
+			size_t mods_len = 0;
+			char mods[32] = "";
 
 			if (kbd->layer_trigger_depth > 0)
 				lt = &kbd->layer_trigger_stack[kbd->layer_trigger_depth - 1];
+			else
+				lt = &kbd->layer_trigger_stack[5];
 
 			for (j = 0; j < MAX_DESCRIPTOR_ARGS; j++) {
 				idx = d->args[j].idx;
@@ -1482,45 +1502,110 @@ static long process_descriptor(struct keyboard *kbd, uint8_t code,
 
 				if (kbd->layer_prefix && is_modifier_layer(kbd, idx)) {
 					toggle_mod_layer(kbd, idx);
-				} else {
 
-					should_update_mod = 1;
-					int was_active = 0;
+					if (kbd->activation != HELD)
+						kbd->activation = TAP;
 
-					for (size_t k = 0; k < MAX_DESCRIPTOR_ARGS; k++) {
-						if (kbd->active_idx[k] == idx) {
+					continue;
+				}
 
-							if (kbd->layer_state[idx].active > 0)
-								deactivate_layer(kbd, idx);
-							else
-								activate_layer(kbd, code, idx);
+				should_update_mod = 1;
 
-							was_active = 1;
-							break;
-						}
-					}
-
-					if (was_active)
+				/* Check active index */
+				for (size_t k = 0; k < MAX_DESCRIPTOR_ARGS; k++) {
+					if (kbd->active_idx[k] != idx)
 						continue;
 
-					if (kbd->layer_state[idx].oneshot_depth) {
-						if (kbd->layer_state[idx].toggled)
-							kbd->layer_state[idx].toggled = 0;
+					if (is_modifier_layer(kbd, idx))
+						continue;
+
+					found_active_idx = 1;
+
+					if (kbd->layer_state[idx].active > 0 && kbd->layer_state[idx].toggled) {
 						deactivate_layer(kbd, idx);
-						kbd->layer_state[idx].oneshot_depth--;
 					}
 
 					kbd->layer_state[idx].toggled = !kbd->layer_state[idx].toggled;
 
+					layer_toggled = kbd->layer_state[idx].toggled;
+					break;
+				}
+
+				if (found_active_idx) {
+					lt = &kbd->layer_trigger_stack[5];
+					lt->other_key_pressed = 1;
+					kbd->activation = TOGGLE;
+
+					/* Handle modifier layer toggle tracking */
+					if (is_modifier_layer(kbd, idx)) {
+						kbd->layer_state[idx].toggled = !kbd->layer_state[idx].toggled;
+
+						if (kbd->layer_state[idx].toggled) {
+							if (lt->toggle_count < MAX_DESCRIPTOR_ARGS)
+								lt->toggle_idx[lt->toggle_count++] = idx;
+						} else {
+							deactivate_layer(kbd, idx);
+							remove_toggle_idx(lt, idx);
+						}
+					}
+
+					continue;
+				}
+
+				/* Normal layer toggle */
+				if (lt) {
+					kbd->layer_state[idx].toggled = !kbd->layer_state[idx].toggled;
+
 					if (kbd->layer_state[idx].toggled) {
 						activate_layer(kbd, code, idx);
-						if (lt && lt->toggle_count < MAX_DESCRIPTOR_ARGS)
+
+						if (lt->toggle_count < MAX_DESCRIPTOR_ARGS)
 							lt->toggle_idx[lt->toggle_count++] = idx;
 					} else {
 						deactivate_layer(kbd, idx);
-						if (lt)
-							remove_toggle_idx(lt, idx);
+						remove_toggle_idx(lt, idx);
 					}
+				} else {
+					should_update_mod = 0;
+					kbd->layer_state[idx].toggled = 1;
+
+					activate_layer(kbd, code, idx);
+					update_mods(kbd, dl, 0);
+
+					kbd->layer_state[idx].oneshot_depth++;
+					oneshot_schedule(kbd, time);
+				}
+			}
+
+			/* Update overlay */
+			if (found_active_idx) {
+        size_t i;
+				for (i = 1; i < kbd->config.nr_layers; i++) {
+					const struct layer *l = &kbd->config.layers[i];
+
+					if (l->type == LT_LAYOUT || !kbd->layer_state[i].toggled)
+						continue;
+
+					if (mods_len > 0 && mods_len < sizeof(mods) - 1)
+						mods[mods_len++] = '-';
+
+					int n = snprintf(mods + mods_len, sizeof(mods) - mods_len, "%s", l->name);
+
+					if (n > 0) {
+						mods_len += n;
+
+						if (mods_len >= sizeof(mods))
+							mods_len = sizeof(mods) - 1;
+					}
+
+					mods[mods_len] = '\0';
+				}
+
+				kbd->output.send_overlay(mods);
+
+				if (!layer_toggled && lt && lt->toggle_count > 0) {
+					resolve_toggle_on_layer(kbd, lt, time);
+					lt->toggle_count = 0;
 				}
 			}
 
@@ -1528,10 +1613,8 @@ static long process_descriptor(struct keyboard *kbd, uint8_t code,
 				update_mods(kbd, -1, 0);
 				clear_oneshot(kbd);
 			}
-
-			if (should_clear_mod)
-				clear_mod_layers(kbd);
 		}
+
 		break;
 	}
 	case OP_SWAPL: {
@@ -1682,6 +1765,10 @@ static long process_descriptor(struct keyboard *kbd, uint8_t code,
 				idx = d->args[j].idx;
 				if (idx == -1)
 					break;
+
+				if (is_modifier_layer(kbd, idx)) {
+          kbd->active_mods = 1;
+				}
 				kbd->active_idx[j] = -1;
 				activate_layer(kbd, code, d->args[j].idx);
 				kbd->active_idx[j] = idx;
@@ -1699,10 +1786,14 @@ static long process_descriptor(struct keyboard *kbd, uint8_t code,
 				if (idx == -1)
 					break;
 
+				if (is_modifier_layer(kbd, idx)) {
+          kbd->active_mods = 0;
+				}
+
 				const char *name = kbd->config.layers[idx].name;
-				deactivate_layer(kbd, idx);
 
 				if (!kbd->layer_state[idx].toggled) {
+          deactivate_layer(kbd, idx);
 					kbd->active_idx[j] = -1;
 					should_clear_toggle = 1;
 				}
