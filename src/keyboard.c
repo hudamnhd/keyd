@@ -71,16 +71,36 @@ static void reset_keystate(struct keyboard *kbd)
 
 static void send_key(struct keyboard *kbd, uint8_t code, uint8_t pressed)
 {
-	if (code == KEYD_NOOP || code == KEYD_EXTERNAL_MOUSE_BUTTON)
-		return;
+    static struct timespec last_left_press = {0};
+    static int left_press_initialized = 0;
 
-	if (pressed)
-		kbd->last_pressed_output_code = code;
+    if (code == KEYD_NOOP || code == KEYD_EXTERNAL_MOUSE_BUTTON)
+        return;
 
-	if (kbd->keystate[code] != pressed) {
-		kbd->keystate[code] = pressed;
-		kbd->output.send_key(code, pressed);
-	}
+    if (code == KEYD_LEFT_MOUSE && pressed) {
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+
+        if (left_press_initialized) {
+            long elapsed_ms =
+                (now.tv_sec - last_left_press.tv_sec) * 1000 +
+                (now.tv_nsec - last_left_press.tv_nsec) / 1000000;
+
+            if (elapsed_ms < 100)
+                return;
+        }
+
+        last_left_press = now;
+        left_press_initialized = 1;
+    }
+
+    if (pressed)
+        kbd->last_pressed_output_code = code;
+
+    if (kbd->keystate[code] != pressed) {
+        kbd->keystate[code] = pressed;
+        kbd->output.send_key(code, pressed);
+    }
 }
 
 static void send_key_macro_wrapper(void *kbd, uint8_t code, uint8_t pressed)
