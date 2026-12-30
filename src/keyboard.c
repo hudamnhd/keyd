@@ -113,6 +113,18 @@ static void clear_mod(struct keyboard *kbd, uint8_t code)
 	}
 }
 
+static int is_mods(struct keyboard *kbd, int idx)
+{
+    const char *name = kbd->config.layers[idx].name;
+
+    return name &&
+        (!strcmp(name, "shift") ||
+         !strcmp(name, "control") ||
+         !strcmp(name, "meta") ||
+         !strcmp(name, "alt") ||
+         !strcmp(name, "altgr"));
+}
+
 static void set_mods(struct keyboard *kbd, uint8_t mods)
 {
 	size_t i;
@@ -160,7 +172,8 @@ static uint8_t update_mods(struct keyboard *kbd, int excluded_layer_idx, uint8_t
 			mods |= layer->mods;
 	}
 
-	set_mods(kbd, mods);
+	if (!kbd->has_layer_prefix)
+		set_mods(kbd, mods);
 
 	return mods;
 }
@@ -257,10 +270,12 @@ static void deactivate_layer(struct keyboard *kbd, int idx)
 {
 	dbg("Deactivating layer %s", kbd->config.layers[idx].name);
 
-	assert(kbd->layer_state[idx].active > 0);
-	kbd->layer_state[idx].active--;
+	if (kbd->layer_state[idx].active > 0) {
+    assert(kbd->layer_state[idx].active > 0);
+    kbd->layer_state[idx].active--;
 
-	kbd->output.on_layer_change(kbd, &kbd->config.layers[idx], 0);
+    kbd->output.on_layer_change(kbd, &kbd->config.layers[idx], 0);
+  }
 }
 
 /*
@@ -416,6 +431,8 @@ static void clear_oneshot(struct keyboard *kbd)
 		while (kbd->layer_state[i].oneshot_depth) {
 			deactivate_layer(kbd, i);
 			kbd->layer_state[i].oneshot_depth--;
+      kbd->has_layer_prefix = 0;
+      kbd->has_layer_oneshot = 0;
 		}
 
 	kbd->oneshot_latch = 0;
@@ -488,6 +505,67 @@ static long calculate_main_loop_timeout(struct keyboard *kbd, long time)
 	return timeout ? timeout - time : 0;
 }
 
+static void set_togglet_layer(struct keyboard *kbd, int idx)
+{
+	kbd->togglet_layers[idx / 8] |= 1 << (idx % 8);
+}
+
+static void unset_togglet_layer(struct keyboard *kbd, int idx)
+{
+	kbd->togglet_layers[idx / 8] &= ~(1 << (idx % 8));
+}
+
+static int is_togglet_layer(struct keyboard *kbd, int idx)
+{
+	return kbd->togglet_layers[idx / 8] & (1 << (idx % 8));
+}
+
+static void descriptor_to_macro(struct keyboard *kbd, const struct descriptor *d, int dl, struct macro *macro)
+{
+	uint8_t code = d->args[0].code;
+	uint8_t mods = d->args[1].mods;
+
+	macro->sz = 1;
+	macro->entries[0].type = MACRO_KEYSEQUENCE;
+	macro->entries[0].data = code | ((uint16_t)mods << 8);
+}
+
+static void handle_togglet_layers(struct keyboard *kbd, const struct descriptor *d)
+{
+	size_t i;
+	int j, idx;
+	int nr_layers = d->nr_layers;
+
+	for (i = 0; i < kbd->config.nr_layers; i++) {
+		if (!is_togglet_layer(kbd, (int)i))
+			continue;
+
+		for (j = 0; j < nr_layers; j++) {
+			idx = d->args[j].idx;
+
+			if (idx == -1 || idx == (int)i)
+				break;
+		}
+
+		if (j < nr_layers && d->args[j].idx == (int)i)
+			continue;
+
+		if (kbd->layer_state[i].toggled) {
+			kbd->layer_state[i].toggled = 0;
+			unset_togglet_layer(kbd, (int)i);
+
+			if (kbd->deactivate_togglet) {
+				deactivate_layer(kbd, (int)i);
+
+				if (kbd->has_layer_prefix)
+					kbd->has_layer_prefix = 0;
+			} else {
+				kbd->layer_state[i].oneshot_depth++;
+			}
+		}
+	}
+}
+
 static long process_descriptor(struct keyboard *kbd, uint8_t code,
 			       const struct descriptor *d, int dl,
 			       int pressed, long time)
@@ -523,7 +601,6 @@ static long process_descriptor(struct keyboard *kbd, uint8_t code,
 		mods = d->args[1].mods;
 		if (pressed) {
 			uint8_t active_mods;
-
 			/*
 			 * Permit variations of the same key
 			 * to be actuated next to each other
@@ -573,10 +650,10 @@ static long process_descriptor(struct keyboard *kbd, uint8_t code,
 			struct descriptor *action;
 			long timeout = d->args[2].timeout;
 
-			if (((time - kbd->last_simple_key_time) >= timeout))
-				action = &kbd->config.descriptors[d->args[1].idx];
-			else
+			if (kbd->has_layer_held || kbd->has_layer_oneshot || (time - kbd->last_simple_key_time) < timeout)
 				action = &kbd->config.descriptors[d->args[0].idx];
+			else
+				action = &kbd->config.descriptors[d->args[1].idx];
 
 			process_descriptor(kbd, code, action, dl, 1, time);
 			for (i = 0; i < CACHE_SIZE; i++) {
@@ -613,13 +690,31 @@ static long process_descriptor(struct keyboard *kbd, uint8_t code,
 		break;
 	case OP_LAYERM:
 	case OP_LAYER:
-		idx = d->args[0].idx;
+		if (d->nr_layers) {
+			for (int j = 0; j < d->nr_layers; j++) {
+				idx = d->args[j].idx;
 
-		if (pressed) {
-			activate_layer(kbd, code, idx);
+				if (idx == -1)
+					break;
+
+				if (pressed)
+					activate_layer(kbd, code, idx);
+				else
+					deactivate_layer(kbd, idx);
+			}
 		} else {
-			deactivate_layer(kbd, idx);
+			idx = d->args[0].idx;
+
+			if (pressed)
+				activate_layer(kbd, code, idx);
+			else
+				deactivate_layer(kbd, idx);
 		}
+
+		if (pressed)
+			kbd->has_layer_held = 1;
+		else
+			kbd->has_layer_held = 0;
 
 		if (kbd->last_pressed_code == code) {
 			kbd->inhibit_modifier_guard = 1;
@@ -629,6 +724,8 @@ static long process_descriptor(struct keyboard *kbd, uint8_t code,
 			update_mods(kbd, -1, 0);
 		}
 
+		if (!pressed)
+			handle_togglet_layers(kbd, d);
 		break;
 	case OP_CLEARM:
 		if(pressed) {
@@ -650,80 +747,155 @@ static long process_descriptor(struct keyboard *kbd, uint8_t code,
 		if(pressed)
 			clear(kbd);
 		break;
-	case OP_OVERLOAD:
-		idx = d->args[0].idx;
-		action = &kbd->config.descriptors[d->args[1].idx];
+	case OP_OVERLOAD: {
+		int j;
+		int nr_layers = d->nr_layers;
+		size_t i;
 
-		if (pressed) {
+		action = &kbd->config.descriptors[d->args[nr_layers].idx];
+
+		if (pressed)
 			kbd->overload_start_time = time;
-			activate_layer(kbd, code, idx);
-			update_mods(kbd, -1, 0);
-		} else {
-			deactivate_layer(kbd, idx);
-			update_mods(kbd, -1, 0);
 
-			if (kbd->last_pressed_code == code &&
-			    (!kbd->config.overload_tap_timeout ||
-			     ((time - kbd->overload_start_time) < kbd->config.overload_tap_timeout))) {
-				if (action->op == OP_MACRO) {
-					/*
-					 * Macro release relies on event logic, so we can't just synthesize a
-					 * descriptor release.
-					 */
-					struct macro *macro = &kbd->config.macros[action->args[0].idx];
-					execute_macro(kbd, dl, macro);
-				} else {
-					process_descriptor(kbd, code, action, dl, 1, time);
-					process_descriptor(kbd, code, action, dl, 0, time);
-				}
+		for (j = 0; j < nr_layers; j++) {
+			idx = d->args[j].idx;
+			if (idx == -1)
+				break;
+
+			if (pressed)
+				activate_layer(kbd, code, idx);
+			else
+				deactivate_layer(kbd, idx);
+		}
+
+		update_mods(kbd, -1, 0);
+
+		if (!pressed && kbd->last_pressed_code == code && (!kbd->config.overload_tap_timeout || (time - kbd->overload_start_time) < kbd->config.overload_tap_timeout)) {
+			if (action->op == OP_MACRO) {
+				/*
+				 * Macro release relies on event logic, so we can't just synthesize a
+				 * descriptor release.
+				 */
+				struct macro *macro = &kbd->config.macros[action->args[0].idx];
+				execute_macro(kbd, dl, macro);
+			} else {
+				process_descriptor(kbd, code, action, dl, 1, time);
+				process_descriptor(kbd, code, action, dl, 0, time);
 			}
+		} else {
+      handle_togglet_layers(kbd, d);
 		}
 
 		break;
+	}
 	case OP_ONESHOTM:
 	case OP_ONESHOTK:
-	case OP_ONESHOT:
-		idx = d->args[0].idx;
+	case OP_ONESHOT: {
+		int j;
 
 		if (pressed) {
+      if (d->op == OP_ONESHOT)
+        kbd->has_layer_held = 1;
+
 			if (d->op == OP_ONESHOTK)
 				process_descriptor(kbd, code, &kbd->config.descriptors[d->args[1].idx], dl, 1, time);
 
-			activate_layer(kbd, code, idx);
+			if (d->op == OP_ONESHOT) {
+				for (j = 0; j < MAX_DESCRIPTOR_ARGS; j++) {
+					idx = d->args[j].idx;
+					if (idx == -1)
+						break;
+					activate_layer(kbd, code, idx);
+				}
+			} else {
+				activate_layer(kbd, code, d->args[0].idx);
+			}
+
 			update_mods(kbd, dl, 0);
 			kbd->oneshot_latch = 1;
 		} else {
+      if (d->op == OP_ONESHOT)
+        kbd->has_layer_held = 0;
+
 			if (d->op == OP_ONESHOTK)
 				process_descriptor(kbd, code, &kbd->config.descriptors[d->args[1].idx], dl, 0, time);
 
 			if (kbd->oneshot_latch) {
-				kbd->layer_state[idx].oneshot_depth++;
+				if (d->op == OP_ONESHOT) {
+					for (j = 0; j < MAX_DESCRIPTOR_ARGS; j++) {
+						idx = d->args[j].idx;
+						if (idx == -1)
+							break;
+						kbd->layer_state[idx].oneshot_depth++;
+					}
+				} else {
+					kbd->layer_state[d->args[0].idx].oneshot_depth++;
+				}
+
+				if (d->op == OP_ONESHOT)
+          kbd->has_layer_oneshot = 1;
+
 				if (kbd->config.oneshot_timeout) {
 					kbd->oneshot_timeout = time + kbd->config.oneshot_timeout;
 					schedule_timeout(kbd, kbd->oneshot_timeout);
 				}
 			} else {
-				deactivate_layer(kbd, idx);
+				if (d->op == OP_ONESHOT) {
+					for (j = 0; j < MAX_DESCRIPTOR_ARGS; j++) {
+						idx = d->args[j].idx;
+						if (idx == -1)
+							break;
+						deactivate_layer(kbd, idx);
+					}
+				} else {
+					deactivate_layer(kbd, d->args[0].idx);
+				}
+
 				update_mods(kbd, -1, 0);
 			}
 		}
 
 		break;
+	}
+	case OP_MACRO3:
 	case OP_MACRO2:
 	case OP_MACRO:
 		if (pressed) {
 			long execution_time;
+			int has_mods = 0;
 
-			if (d->op == OP_MACRO2) {
+			if (d->op == OP_MACRO3)
+				action = &kbd->config.descriptors[d->args[2].idx];
+			else if (d->op == OP_MACRO2)
 				macro = &kbd->config.macros[d->args[2].idx];
-
-				timeout = d->args[0].timeout;
-				kbd->macro_repeat_interval = d->args[1].timeout;
-			} else {
+			else
 				macro = &kbd->config.macros[d->args[0].idx];
 
-				timeout = kbd->config.macro_timeout;
-				kbd->macro_repeat_interval = kbd->config.macro_repeat_timeout;
+			timeout = (d->op == OP_MACRO) ? kbd->config.macro_timeout : d->args[0].timeout;
+			kbd->macro_repeat_interval = (d->op == OP_MACRO) ? kbd->config.macro_repeat_timeout : d->args[1].timeout;
+
+			if (d->op == OP_MACRO3) {
+				size_t i;
+				for (i = 0; i < kbd->config.nr_layers; i++) {
+					if (!is_togglet_layer(kbd, (int)i))
+						continue;
+
+					if (is_mods(kbd, (int)i)) {
+						has_mods = 1;
+						break;
+					}
+				}
+			}
+
+			if (d->op == OP_MACRO3 && (kbd->has_layer_prefix || has_mods)) {
+				process_descriptor(kbd, code, action, dl, 1, time);
+				process_descriptor(kbd, code, action, dl, 0, time);
+				break;
+			}
+
+			if (d->op == OP_MACRO3) {
+				macro = &kbd->config.macros[REPEAT_MACRO_IDX];
+				descriptor_to_macro(kbd, action, dl, macro);
 			}
 
 			clear_oneshot(kbd);
@@ -737,7 +909,6 @@ static long process_descriptor(struct keyboard *kbd, uint8_t code,
 
 			kbd->last_repeatable_action = *d;
 		}
-
 		break;
 	case OP_TOGGLEM:
 	case OP_TOGGLE:
@@ -756,6 +927,60 @@ static long process_descriptor(struct keyboard *kbd, uint8_t code,
 		}
 
 		break;
+	case OP_TOGGLEP:
+	case OP_TOGGLET: {
+		const struct layer *l = &kbd->config.layers[dl];
+		int nr_layers = d->nr_layers;
+		int j;
+		int all_mods = 1;
+
+		if (pressed) {
+			if (d->op == OP_TOGGLEP) {
+				kbd->layer_prefix = kbd->config.descriptors[d->args[nr_layers].idx];
+				kbd->has_layer_prefix = 1;
+			}
+
+			if (l->type != LT_LAYOUT && !kbd->layer_state[dl].oneshot_depth) {
+
+				for (j = 0; j < nr_layers; j++) {
+					idx = d->args[j].idx;
+
+					if (idx == -1)
+						break;
+
+					if (!is_mods(kbd, idx)) {
+						all_mods = 0;
+						break;
+					}
+				}
+
+				for (j = 0; j < nr_layers; j++) {
+					idx = d->args[j].idx;
+					if (idx == -1)
+						break;
+
+					if (kbd->layer_state[idx].active && !kbd->layer_state[idx].toggled && all_mods) {
+						deactivate_layer(kbd, idx);
+					} else {
+						kbd->layer_state[idx].toggled = !kbd->layer_state[idx].toggled;
+
+						if (kbd->layer_state[idx].toggled) {
+							activate_layer(kbd, code, idx);
+							set_togglet_layer(kbd, idx);
+						} else {
+							deactivate_layer(kbd, idx);
+							unset_togglet_layer(kbd, idx);
+						}
+					}
+				}
+
+				update_mods(kbd, -1, 0);
+				clear_oneshot(kbd);
+			}
+		}
+
+		break;
+	}
 	case OP_TAPHOLD3:
 		/*
 		 * tap / hold / double-tap on a single key.
@@ -841,28 +1066,27 @@ static long process_descriptor(struct keyboard *kbd, uint8_t code,
 		}
 		break;
 	case OP_SWAP:
-	case OP_SWAPM:
-		idx = d->args[0].idx;
-		macro = d->op == OP_SWAPM ?  &kbd->config.macros[d->args[1].idx] : NULL;
+	case OP_SWAPK:
+	case OP_SWAPM: {
+		int j;
+		int nr_layers = d->nr_layers;
 
+		macro = d->op == OP_SWAPM ? &kbd->config.macros[d->args[nr_layers].idx] : NULL;
+		action = d->op == OP_SWAPK ? &kbd->config.descriptors[d->args[nr_layers].idx] : NULL;
 		if (pressed) {
 			size_t i;
 			struct cache_entry *ce = NULL;
+			int transfer_toggled = 0;
+			int transfer_oneshot = 0;
 
 			if (kbd->layer_state[dl].toggled) {
 				deactivate_layer(kbd, dl);
 				kbd->layer_state[dl].toggled = 0;
-
-				activate_layer(kbd, 0, idx);
-				kbd->layer_state[idx].toggled = 1;
-				update_mods(kbd, -1, 0);
+				transfer_toggled = 1;
 			} else if (kbd->layer_state[dl].oneshot_depth) {
 				deactivate_layer(kbd, dl);
 				kbd->layer_state[dl].oneshot_depth--;
-
-				activate_layer(kbd, 0, idx);
-				kbd->layer_state[idx].oneshot_depth++;
-				update_mods(kbd, -1, 0);
+				transfer_oneshot = 1;
 			} else {
 				for (i = 0; i < CACHE_SIZE; i++) {
 					uint8_t code = kbd->cache[i].code;
@@ -877,29 +1101,67 @@ static long process_descriptor(struct keyboard *kbd, uint8_t code,
 
 				if (ce) {
 					ce->d.op = OP_LAYER;
-					ce->d.args[0].idx = idx;
+
+					for (j = 0; j < nr_layers; j++)
+						ce->d.args[j].idx = d->args[j].idx;
 
 					deactivate_layer(kbd, dl);
-					activate_layer(kbd, ce->code, idx);
+
+					for (j = 0; j < nr_layers; j++) {
+						idx = d->args[j].idx;
+						if (idx == -1)
+							break;
+
+						activate_layer(kbd, ce->code, idx);
+					}
 
 					update_mods(kbd, -1, 0);
 				}
 			}
 
+			if (transfer_toggled || transfer_oneshot) {
+
+				for (j = 0; j < nr_layers; j++) {
+					idx = d->args[j].idx;
+					if (idx == -1)
+						break;
+
+					activate_layer(kbd, 0, idx);
+
+					if (transfer_toggled)
+						kbd->layer_state[idx].toggled = 1;
+					else
+						kbd->layer_state[idx].oneshot_depth++;
+				}
+
+				update_mods(kbd, -1, 0);
+			}
+
 			if (macro)
 				execute_macro(kbd, dl, macro);
+
+			if (action && (action->op != OP_MACRO))
+				process_descriptor(kbd, code, action, dl, 1, time);
 		} else {
-			if (macro &&
-			    macro->sz == 1 &&
-			    macro->entries[0].type == MACRO_KEYSEQUENCE) {
+			if (macro && macro->sz == 1 && macro->entries[0].type == MACRO_KEYSEQUENCE) {
 				uint8_t code = macro->entries[0].data;
 
 				send_key(kbd, code, 0);
 				update_mods(kbd, -1, 0);
 			}
+
+			if (action) {
+				if (action && (action->op == OP_MACRO)) {
+					struct macro *macro = &kbd->config.macros[action->args[0].idx];
+					execute_macro(kbd, dl, macro);
+				} else {
+					process_descriptor(kbd, code, action, dl, 0, time);
+				}
+			}
 		}
 
 		break;
+	}
 	}
 
 	if (pressed)
@@ -1287,6 +1549,15 @@ static long process_event(struct keyboard *kbd, uint8_t code, int pressed, long 
 
 			lookup_descriptor(kbd, code, &d, &dl);
 
+			const struct layer *l = &kbd->config.layers[dl];
+
+			if (l->type != LT_LAYOUT) {
+				if (d.op != OP_OVERLOAD && d.op != OP_OVERLOAD)
+					kbd->deactivate_togglet = 0;
+				if (d.op != OP_TOGGLET && d.op != OP_TOGGLEP)
+					kbd->deactivate_togglet = 1;
+			}
+
 			if (cache_set(kbd, code, &(struct cache_entry) { .d = d, .dl = dl, .layer = 0 }))
 				goto exit;
 		} else {
@@ -1300,7 +1571,40 @@ static long process_event(struct keyboard *kbd, uint8_t code, int pressed, long 
 			dl = ce->dl;
 		}
 
-		process_descriptor(kbd, code, &d, dl, pressed, time);
+		if (pressed && kbd->has_layer_prefix && (d.op == OP_KEYSEQUENCE || d.op == OP_MACRO3)) {
+
+			int i;
+			struct macro *macro = &kbd->config.macros[REPEAT_MACRO_IDX];
+			struct descriptor *action = (d.op == OP_MACRO3) ? &kbd->config.descriptors[d.args[2].idx] : &d;
+			uint8_t active_mods_action = update_mods(kbd, dl, action->args[1].mods);
+
+			macro->sz = 2;
+
+			// Prefix keysequence
+			macro->entries[0].type = MACRO_KEYSEQUENCE;
+			macro->entries[0].data = kbd->layer_prefix.args[0].code | ((uint16_t)kbd->layer_prefix.args[1].mods << 8);
+
+			// Main keysequence
+			macro->entries[1].type = MACRO_KEYSEQUENCE;
+			macro->entries[1].data = action->args[0].code | ((uint16_t)active_mods_action << 8);
+
+			// Configure repeat macro
+			kbd->last_repeatable_action.op = OP_MACRO2;
+			kbd->last_repeatable_action.args[0].timeout = 200;
+			kbd->last_repeatable_action.args[1].timeout = 50;
+			kbd->last_repeatable_action.args[2].idx = REPEAT_MACRO_IDX;
+
+			process_descriptor(kbd, code, &kbd->last_repeatable_action, dl, 1, time);
+
+			// Update cache
+			for (i = 0; i < CACHE_SIZE; i++) {
+				if (kbd->cache[i].code == code)
+					kbd->cache[i].d = kbd->last_repeatable_action;
+			}
+
+		} else {
+			process_descriptor(kbd, code, &d, dl, pressed, time);
+		}
 	}
 
 

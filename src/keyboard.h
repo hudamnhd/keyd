@@ -12,6 +12,7 @@
 #include "config.h"
 #include "device.h"
 
+#define REPEAT_MACRO_IDX	254
 #define MAX_ACTIVE_KEYS	32
 #define CACHE_SIZE	16 //Effectively nkro
 
@@ -51,6 +52,8 @@ struct keyboard {
 	uint8_t last_pressed_code;
 
 	uint8_t oneshot_latch;
+	uint8_t togglet_layers[(MAX_LAYERS + 7) / 8];
+	int deactivate_togglet;
 
 	uint8_t inhibit_modifier_guard;
 
@@ -72,7 +75,7 @@ struct keyboard {
 	long taphold3_last_time;
 
 	long timeouts[128];
-	size_t nr_timeouts; 
+	size_t nr_timeouts;
 
 	struct active_chord {
 		uint8_t active;
@@ -133,6 +136,10 @@ struct keyboard {
 	} layer_state[MAX_LAYERS];
 
 	struct descriptor last_repeatable_action;
+	struct descriptor layer_prefix;
+	int has_layer_prefix;
+	int has_layer_held;
+	int has_layer_oneshot;
 
 	uint8_t keystate[256];
 

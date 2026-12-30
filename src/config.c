@@ -100,6 +100,7 @@ static struct {
 	{ "taphold3",	NULL,	OP_TAPHOLD3,	{ ARG_DESCRIPTOR, ARG_DESCRIPTOR, ARG_DESCRIPTOR } },
 
 	{ "macro2", 	NULL,	OP_MACRO2,	{ ARG_TIMEOUT, ARG_TIMEOUT, ARG_MACRO } },
+	{ "macro3", 	NULL,	OP_MACRO3,	{ ARG_TIMEOUT, ARG_TIMEOUT, ARG_DESCRIPTOR } },
 	{ "setlayout", 	NULL,	OP_LAYOUT,	{ ARG_LAYOUT } },
 
 	{ "repeat", 	NULL,	OP_REPEAT,	{} },
@@ -304,6 +305,39 @@ static struct descriptor *layer_lookup_chord(struct layer *layer, uint8_t *keys,
 	return NULL;
 }
 
+static uint8_t get_custom_layer(const char *fn)
+{
+	if (!strcmp(fn, "togglep"))
+		return OP_TOGGLEP;
+	if (!strcmp(fn, "togglet"))
+		return OP_TOGGLET;
+	if (!strcmp(fn, "oneshot"))
+		return OP_ONESHOT;
+	if (!strcmp(fn, "swap"))
+		return OP_SWAP;
+	if (!strcmp(fn, "swapm"))
+		return OP_SWAPM;
+	if (!strcmp(fn, "swapk"))
+		return OP_SWAPK;
+	if (!strcmp(fn, "overload"))
+		return OP_OVERLOAD;
+	if (!strcmp(fn, "layer"))
+		return OP_LAYER;
+	return 0;
+}
+
+static int custom_layer_has_action(uint8_t op)
+{
+	switch (op) {
+	case OP_TOGGLEP:
+	case OP_OVERLOAD:
+	case OP_SWAPM:
+	case OP_SWAPK:
+		return 1;
+	default:
+		return 0;
+	}
+}
 /*
  * Consumes a string of the form `[<layer>.]<key> = <descriptor>` and adds the
  * mapping to the corresponding layer in the config.
@@ -709,6 +743,109 @@ static int parse_descriptor(char *s,
 				err("failed to parse %s", buf);
 				return -1;
 			}
+		}
+
+		uint8_t op = get_custom_layer(fn);
+
+		if (op) {
+			int j;
+			int layer_arg = 0;
+			int has_action = custom_layer_has_action(op);
+			int action_arg = -1;
+			size_t min_args = has_action ? 2 : 1;
+
+			if (nargs < min_args || nargs > MAX_DESCRIPTOR_ARGS) {
+				err("%s requires %zu to %d arguments", fn, min_args, MAX_DESCRIPTOR_ARGS);
+				return -1;
+			}
+
+			d->op = op;
+			d->nr_layers = 0;
+
+			for (j = 0; j < MAX_DESCRIPTOR_ARGS; j++)
+				d->args[j].idx = -1;
+
+			/*
+			 * For overloadt2l:
+			 *
+			 *     overloadt2l(layer ..., action)
+			 *
+			 * The last argument is always the action.
+			 */
+			if (has_action)
+				action_arg = nargs - 1;
+
+			for (j = 0; j < (int)nargs; j++) {
+				int16_t li;
+
+				/*
+				 * Last argument is the action.
+				 * Store it after all layer arguments:
+				 *
+				 * args[0 ... nr_layers-1] = layers
+				 * args[nr_layers]         = action
+				 */
+				if (j == action_arg) {
+					struct descriptor desc;
+
+					if (!strncmp(args[j], "macro(", 6)) {
+						struct macro *macro;
+
+						if (config->nr_macros >= ARRAY_SIZE(config->macros)) {
+							err("max macros (%d), exceeded", ARRAY_SIZE(config->macros));
+							return -1;
+						}
+
+						macro = &config->macros[config->nr_macros];
+
+						if (parse_macro_expression(args[j], macro))
+							return -1;
+
+						d->args[layer_arg].idx = config->nr_macros++;
+					} else {
+						if (parse_descriptor(args[j], &desc, config))
+							return -1;
+
+						if (config->nr_descriptors >= ARRAY_SIZE(config->descriptors)) {
+							err("maximum descriptors exceeded");
+							return -1;
+						}
+
+						config->descriptors[config->nr_descriptors] = desc;
+						d->args[layer_arg].idx = config->nr_descriptors++;
+					}
+
+					continue;
+				}
+
+				if (!strcmp(args[j], "main")) {
+					err("the main layer cannot be used in %s", fn);
+					return -1;
+				}
+
+				li = config_get_layer_index(config, args[j]);
+
+				if (li == -1 || config->layers[li].type == LT_LAYOUT) {
+					err("%s is not a valid layer", args[j]);
+					return -1;
+				}
+
+				if (layer_arg >= MAX_DESCRIPTOR_ARGS) {
+					err("too many layers in %s", fn);
+					return -1;
+				}
+
+				d->args[layer_arg++].idx = li;
+			}
+
+			if (layer_arg == 0) {
+				err("%s requires at least one layer", fn);
+				return -1;
+			}
+
+			d->nr_layers = layer_arg;
+
+			return 0;
 		}
 
 		for (i = 0; i < ARRAY_SIZE(actions); i++) {

@@ -35,6 +35,7 @@ enum op {
 	OP_LAYERM,
 	OP_SWAP,
 	OP_SWAPM,
+	OP_SWAPK,
 	OP_LAYER,
 	OP_LAYOUT,
 	OP_CLEAR,
@@ -45,10 +46,13 @@ enum op {
 	OP_OVERLOAD_IDLE_TIMEOUT,
 	OP_TOGGLE,
 	OP_TOGGLEM,
+	OP_TOGGLET,
+	OP_TOGGLEP,
 	OP_REPEAT,
 
 	OP_MACRO,
 	OP_MACRO2,
+	OP_MACRO3,
 	OP_COMMAND,
 	OP_TIMEOUT,
 	OP_TAPHOLD3,
@@ -72,6 +76,7 @@ union descriptor_arg {
 /* Describes the intended purpose of a key (corresponds to an 'action' in user parlance). */
 
 struct descriptor {
+	uint8_t nr_layers;
 	enum op op;
 	union descriptor_arg args[MAX_DESCRIPTOR_ARGS];
 };
