@@ -745,6 +745,27 @@ static int parse_descriptor(char *s,
 			}
 		}
 
+		/* Build:
+		 * overloadi(ACTION, timeout(overloadt2(LAYER, ACTION, 200), 300, ACTION), 125)
+		 */
+		if (!strcmp(fn, "lettermod2")) {
+			if (nargs < 2 || nargs > 5) {
+				err("%s requires 2 to 5 arguments", fn);
+				return -1;
+			}
+
+			const char *t1 = nargs > 2 ? args[2] : "300";
+			const char *t2 = nargs > 3 ? args[3] : "650";
+			const char *t3 = nargs > 4 ? args[4] : "150";
+
+			snprintf(buf, sizeof buf, "overloadi(%s, timeout(overloadt2(%s, %s, %s), %s, %s), %s)", args[1], args[0], args[1], t1, t2, args[1], t3);
+
+			if (parse_fn(buf, &fn, args, &nargs)) {
+				err("failed to parse %s", buf);
+				return -1;
+			}
+		}
+
 		uint8_t op = get_custom_layer(fn);
 
 		if (op) {
