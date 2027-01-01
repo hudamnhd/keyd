@@ -535,6 +535,7 @@ static void handle_togglet_layers(struct keyboard *kbd, const struct descriptor 
 	size_t i;
 	int j, idx;
 	int nr_layers = d->nr_layers;
+	int should_update_mod = 0;
 
 	for (i = 0; i < kbd->config.nr_layers; i++) {
 		if (!is_togglet_layer(kbd, (int)i))
@@ -556,7 +557,7 @@ static void handle_togglet_layers(struct keyboard *kbd, const struct descriptor 
 
 			if (kbd->deactivate_togglet) {
 				deactivate_layer(kbd, (int)i);
-
+				should_update_mod = 1;
 				if (kbd->has_layer_prefix)
 					kbd->has_layer_prefix = 0;
 			} else {
@@ -564,6 +565,9 @@ static void handle_togglet_layers(struct keyboard *kbd, const struct descriptor 
 			}
 		}
 	}
+
+	if (should_update_mod)
+		update_mods(kbd, -1, 0);
 }
 
 static long process_descriptor(struct keyboard *kbd, uint8_t code,
